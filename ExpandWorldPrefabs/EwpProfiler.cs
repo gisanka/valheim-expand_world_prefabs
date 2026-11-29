@@ -15,7 +15,7 @@ namespace ExpandWorld.Prefab;
 // All game state is read-only. Aggregate locks also cover calls from other threads.
 internal static class EwpProfiler
 {
-  internal const string ProfilerVersion = "1.17";
+  internal const string ProfilerVersion = "1.18";
   private static ConfigEntry<bool> Enable = null!;
   private static ConfigEntry<bool> OnJoin = null!;
   private static ConfigEntry<bool> OnStartup = null!;
@@ -38,6 +38,8 @@ internal static class EwpProfiler
   private static readonly Dictionary<string, Totals> Stats = new(StringComparer.Ordinal);
   private static readonly Dictionary<string, DirectRuleTotals> DirectStats = new(StringComparer.Ordinal);
   private static readonly Dictionary<string, SearchTotals> SearchStats = new(StringComparer.Ordinal);
+  // One aggregate per exact RuleIdentity; never keep individual affected ZDOs.
+  private static readonly Dictionary<string, ClientOwnedWriteTotals> ClientOwnedWrites = new(StringComparer.Ordinal);
   private static readonly Dictionary<long, ChainTotals> ChainStats = new();
   private static readonly SortedDictionary<long, Timeline> Seconds = new();
   private static readonly SortedDictionary<long, RuntimeRow> RuntimeSeconds = new();
@@ -81,6 +83,12 @@ internal static class EwpProfiler
   private const int MaxSpawnEvents = 600;
   private static int DroppedSpawnEvents;
   private static int SpawnProfilerErrors;
+  private sealed class ClientOwnedWriteTotals
+  {
+    internal long InjectDataWrites;
+    internal long OtherSyncedWrites;
+  }
+
   // Session-local connection sequence persists across report rotation (not world state).
   private static readonly Dictionary<string, int> ConnectedPlayerJoins = new(StringComparer.Ordinal);
   private static int NextJoinOrdinal;
@@ -120,6 +128,35 @@ internal static class EwpProfiler
       key.IndexOf(RuleDetailFilter.Value.Trim(), StringComparison.OrdinalIgnoreCase) >= 0);
   internal static Scope BeginRuleDetail(Rule rule, string step) =>
     Running && rule.ProfileDetails ? Begin("rule-detail", step, rule.ProfilerKey) : default;
+
+  // A non-zero foreign owner is called client-owned only when that peer is
+  // actually connected. Ownership is sampled BEFORE entry.Write(zdo).
+  internal static bool IsConnectedClientOwner(long owner, long serverOwner, bool peerConnected) =>
+    owner != 0 && owner != serverOwner && peerConnected;
+
+  internal static void RecordClientOwnedDataWrite(string ruleIdentity, bool effectiveInjectData, long ownerAtWrite)
+  {
+    if (!Running || ownerAtWrite == 0) return;
+    var manager = ZDOMan.instance;
+    if (manager == null || ownerAtWrite == manager.m_sessionID) return;
+    RecordClientOwnedDataWrite(ruleIdentity, effectiveInjectData, ownerAtWrite,
+      manager.m_sessionID, PeerManager.GetPeer(ownerAtWrite) != null);
+  }
+
+  // Separate predicate input allows regression tests without live ZNet peers.
+  internal static void RecordClientOwnedDataWrite(string ruleIdentity, bool effectiveInjectData,
+    long ownerAtWrite, long serverOwner, bool peerConnected)
+  {
+    if (!Running || !IsConnectedClientOwner(ownerAtWrite, serverOwner, peerConnected)) return;
+    lock (Sync)
+    {
+      if (!Running) return;
+      if (!ClientOwnedWrites.TryGetValue(ruleIdentity, out var totals))
+        ClientOwnedWrites[ruleIdentity] = totals = new ClientOwnedWriteTotals();
+      if (effectiveInjectData) totals.InjectDataWrites++;
+      else totals.OtherSyncedWrites++;
+    }
+  }
 
   // No-op return paths are counted without taking the profiler aggregate lock.
   internal static void SavedDataSkipped(bool cooldown)
@@ -317,7 +354,7 @@ internal static class EwpProfiler
     lock (Sync)
     {
       if (Running) return false;
-      Stats.Clear(); DirectStats.Clear(); SearchStats.Clear(); ChainStats.Clear(); Seconds.Clear(); Slow.Clear(); PlayerMarkers.Clear();
+      Stats.Clear(); DirectStats.Clear(); SearchStats.Clear(); ClientOwnedWrites.Clear(); ChainStats.Clear(); Seconds.Clear(); Slow.Clear(); PlayerMarkers.Clear();
       SlowQualified = 0; SlowKinds.Clear(); SlowDetails.Clear(); SlowDetailOverflow.Clear();
       RuntimeSeconds.Clear(); SlowRoots.Clear(); DroppedSlowRoots = 0; SlowRootCandidates = 0;
       Markers.Clear(); DroppedMarkers = 0;
@@ -1415,6 +1452,10 @@ internal static class EwpProfiler
       "Output directory: " + path,
       "Measured scopes: " + stats.Sum(s => s.Value.Count),
       "Search groups: " + searches.Length + "; search calls: " + searches.Sum(s => s.Value.Count),
+      "Client-owned synced ZDO data writes: " +
+        ClientOwnedWrites.Values.Sum(x => x.InjectDataWrites + x.OtherSyncedWrites) +
+        "; effective injectData writes: " + ClientOwnedWrites.Values.Sum(x => x.InjectDataWrites) +
+        "; rules: " + ClientOwnedWrites.Count,
       "Saved-data: idle checks=" + SavedDataIdleChecks + "; cooldown checks=" + SavedDataCooldownChecks +
         "; write attempts=" + SavedDataAttempts + "; completed=" + SavedDataSuccesses +
         "; last database entries=" + SavedDataLastEntries + "; last UTF-8 bytes=" + SavedDataLastBytes +
@@ -1504,6 +1545,19 @@ internal static class EwpProfiler
       general.Add(Clean(kv.Key.Substring(0, sep)) + "\t" + Clean(kv.Key.Substring(sep + 1)) + "\t" + s.Count + "\t" + Num(Ms(s.Inclusive)) + "\t" + Num(Ms(s.Exclusive)) + "\t" + Num(Ms(s.Inclusive) / s.Count) + "\t" + Num(Ms(s.Max)) + "\t" + s.Percentile(.5) + "\t" + s.Percentile(.95) + "\t" + s.Percentile(.99));
     }
     Write("ProfilerRules.tsv", general);
+    var clientOwnedRows = new List<string> {
+      "RuleIdentity\tInjectDataWrites\tOtherSyncedWrites\tTotalWrites"
+    };
+    foreach (var kv in ClientOwnedWrites.OrderByDescending(x =>
+        x.Value.InjectDataWrites + x.Value.OtherSyncedWrites)
+      .ThenBy(x => x.Key, StringComparer.Ordinal))
+    {
+      var counts = kv.Value;
+      clientOwnedRows.Add(Clean(kv.Key) + "\t" + counts.InjectDataWrites +
+        "\t" + counts.OtherSyncedWrites + "\t" +
+        (counts.InjectDataWrites + counts.OtherSyncedWrites));
+    }
+    Write("ProfilerClientOwnedWrites.tsv", clientOwnedRows);
     var directRows = new List<string> { "RuleIdentity\tDirectWorkMs\tRuleExecutions\tRuleInclusiveMs\tAttributedExclusiveSlices" };
     foreach (var kv in directStats.OrderByDescending(x => x.Value.WorkTicks))
       directRows.Add(Clean(kv.Key) + "\t" + Num(Ms(kv.Value.WorkTicks)) + "\t" + kv.Value.Executions + "\t" + Num(Ms(kv.Value.RuleInclusiveTicks)) + "\t" + kv.Value.Slices);

@@ -167,7 +167,11 @@ public class Manager
         {
           if (info.TriggerRules)
             HandleChanged.QueueData(zdo, entry);
+          var ownerAtWrite = EwpProfiler.Active ? zdo.GetOwner() : 0L;
           entry.Write(zdo);
+          // Count successful synced EWP writes made while a connected client
+          // owns the object. Later owner changes/revision bumps are separate.
+          EwpProfiler.RecordClientOwnedDataWrite(info.ProfilerKey, inject, ownerAtWrite);
         }
         else
           entry.WriteServer(zdo);

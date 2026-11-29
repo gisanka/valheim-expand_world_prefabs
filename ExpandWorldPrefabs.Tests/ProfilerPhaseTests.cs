@@ -87,7 +87,46 @@ public class ProfilerPhaseTests
     Assert.That(metadata!.Name + " " + metadata.Version,
       Is.EqualTo("Expand World Prefabs 1.68"));
     Assert.That(EWP.VERSION, Is.EqualTo("1.68"));
-    Assert.That(EwpProfiler.ProfilerVersion, Is.EqualTo("1.17"));
+    Assert.That(EwpProfiler.ProfilerVersion, Is.EqualTo("1.18"));
+  }
+
+  [Test]
+  public void ClientOwnedWriteGateDistinguishesZeroServerAndDisconnectedOwners()
+  {
+    Assert.That(EwpProfiler.IsConnectedClientOwner(0, 100, true), Is.False);
+    Assert.That(EwpProfiler.IsConnectedClientOwner(100, 100, true), Is.False);
+    Assert.That(EwpProfiler.IsConnectedClientOwner(200, 100, false), Is.False);
+    Assert.That(EwpProfiler.IsConnectedClientOwner(200, 100, true), Is.True);
+  }
+
+  [Test]
+  public void ClientOwnedDataWritesAggregateByExactRuleAcrossInjectModesAndResetAtRotation()
+  {
+    const string ruleA = "expand_world/a.yaml#entry=2|Create|Dverger|";
+    const string ruleB = "expand_world/a.yaml#entry=3|Create|Dverger|";
+    Start("client-owned-writes");
+    EwpProfiler.RecordClientOwnedDataWrite(ruleA, true, 200, 100, true);
+    EwpProfiler.RecordClientOwnedDataWrite(ruleA, true, 200, 100, true);
+    EwpProfiler.RecordClientOwnedDataWrite(ruleA, false, 200, 100, true);
+    EwpProfiler.RecordClientOwnedDataWrite(ruleB, true, 300, 100, true);
+    EwpProfiler.RecordClientOwnedDataWrite(ruleB, true, 0, 100, true);
+    EwpProfiler.RecordClientOwnedDataWrite(ruleB, true, 100, 100, true);
+    EwpProfiler.RecordClientOwnedDataWrite(ruleB, true, 300, 100, false);
+    Assert.That(EwpProfiler.Stop("test-report"), Is.True);
+
+    var rows = File.ReadAllLines(Path.Combine(directory, "client-owned-writes", "ProfilerClientOwnedWrites.tsv"))
+      .Select(line => line.Split('\t')).ToArray();
+    Assert.That(rows, Has.Length.EqualTo(3), "Header plus exactly two distinct rule identities.");
+    Assert.That(rows[0], Is.EqualTo(new[] { "RuleIdentity", "InjectDataWrites", "OtherSyncedWrites", "TotalWrites" }));
+    Assert.That(rows[1], Is.EqualTo(new[] { ruleA, "2", "1", "3" }));
+    Assert.That(rows[2], Is.EqualTo(new[] { ruleB, "1", "0", "1" }));
+    var summary = File.ReadAllText(Path.Combine(directory, "client-owned-writes", "ProfilerSummary.txt"));
+    Assert.That(summary, Does.Contain("Client-owned synced ZDO data writes: 4; effective injectData writes: 3; rules: 2"));
+
+    Start("empty-client-owned-writes");
+    Assert.That(EwpProfiler.Stop("test-report"), Is.True);
+    Assert.That(File.ReadAllLines(Path.Combine(directory, "empty-client-owned-writes",
+      "ProfilerClientOwnedWrites.tsv")), Has.Length.EqualTo(1));
   }
 
   [Test]
