@@ -105,7 +105,8 @@ public static class PokeTimers
         Remove(entry);
         if (ZDOMan.instance.GetZDO(entry.Id) != null)
         {
-          EwpProfiler.RecordPokeDispatch(ZNet.instance.m_netTime - entry.Due, entry.Restored);
+          EwpProfiler.RecordPokeDispatch(ZNet.instance.m_netTime - entry.Due,
+            entry.Restored, entry.Args.Length > 0 ? entry.Args[0] : "");
           using var profiling = EwpProfiler.BeginDeferred(entry.Trace, entry.Args.Length > 0 ? entry.Args[0] : "");
           Manager.Handle(ActionType.Poke, entry.Args, entry.Id);
         }

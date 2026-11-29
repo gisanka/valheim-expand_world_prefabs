@@ -15,7 +15,7 @@ namespace ExpandWorld.Prefab;
 // All game state is read-only. Aggregate locks also cover calls from other threads.
 internal static class EwpProfiler
 {
-  internal const string ProfilerVersion = "1.18";
+  internal const string ProfilerVersion = "1.19";
   private static ConfigEntry<bool> Enable = null!;
   private static ConfigEntry<bool> OnJoin = null!;
   private static ConfigEntry<bool> OnStartup = null!;
@@ -40,6 +40,12 @@ internal static class EwpProfiler
   private static readonly Dictionary<string, SearchTotals> SearchStats = new(StringComparer.Ordinal);
   // One aggregate per exact RuleIdentity; never keep individual affected ZDOs.
   private static readonly Dictionary<string, ClientOwnedWriteTotals> ClientOwnedWrites = new(StringComparer.Ordinal);
+  // One bounded aggregate per exact timer poke name, separated by restored/regular
+  // origin. Any untracked names still contribute to explicit overflow totals.
+  private const int MaxPokeLatenessNames = 1024;
+  private const int MaxPokeLatenessNameChars = 256;
+  private static readonly Dictionary<string, PokeLatenessTotals> PokeLatenessByName = new(StringComparer.Ordinal);
+  private static PokeLatenessTotals PokeLatenessOverflow = new();
   private static readonly Dictionary<long, ChainTotals> ChainStats = new();
   private static readonly SortedDictionary<long, Timeline> Seconds = new();
   private static readonly SortedDictionary<long, RuntimeRow> RuntimeSeconds = new();
@@ -355,6 +361,7 @@ internal static class EwpProfiler
     {
       if (Running) return false;
       Stats.Clear(); DirectStats.Clear(); SearchStats.Clear(); ClientOwnedWrites.Clear(); ChainStats.Clear(); Seconds.Clear(); Slow.Clear(); PlayerMarkers.Clear();
+      PokeLatenessByName.Clear(); PokeLatenessOverflow = new PokeLatenessTotals();
       SlowQualified = 0; SlowKinds.Clear(); SlowDetails.Clear(); SlowDetailOverflow.Clear();
       RuntimeSeconds.Clear(); SlowRoots.Clear(); DroppedSlowRoots = 0; SlowRootCandidates = 0;
       Markers.Clear(); DroppedMarkers = 0;
@@ -1253,10 +1260,32 @@ internal static class EwpProfiler
     }
   }
 
+  private sealed class PokeLatenessTotals
+  {
+    internal readonly Totals Regular = new();
+    internal readonly Totals Restored = new();
+    internal long Count => Regular.Count + Restored.Count;
+    internal void Add(long latenessTicks, bool restored)
+    {
+      if (restored) Restored.Add(latenessTicks, 0);
+      else Regular.Add(latenessTicks, 0);
+    }
+  }
+
+  private static string PokeLatenessRow(string name, string nameGroup,
+    string timerSource, Totals totals) =>
+    Clean(name) + "\t" + nameGroup + "\t" + timerSource + "\t" + totals.Count +
+    "\t" + Num(Ms(totals.Inclusive)) +
+    "\t" + Num(totals.Count == 0 ? 0 : Ms(totals.Inclusive) / totals.Count) +
+    "\t" + Num(Ms(totals.Max)) + "\t" + totals.Percentile(.5) +
+    "\t" + totals.Percentile(.95) + "\t" + totals.Percentile(.99);
+
   private sealed class RuntimeRow
   {
     internal readonly Totals Updates = new();
     internal readonly Totals PokeDelay = new();
+    internal readonly Totals RegularPokeDelay = new();
+    internal readonly Totals RestoredPokeDelay = new();
     internal long MaxUpdateInterval, PokeCount, RestoredPokes;
     internal long Gc0, Gc1, Gc2;
     internal int Peers = -1, QueueDepth = -1;
@@ -1294,16 +1323,39 @@ internal static class EwpProfiler
       }
     }
   }
-  internal static void RecordPokeDispatch(double lateness, bool restored)
+  // Timers are counted only when their target still exists and dispatch is
+  // about to run. The name describes the delayed recipient, not the cause
+  // of its lateness. Values are measured in Valheim network time.
+  internal static void RecordPokeDispatch(double lateness, bool restored, string pokeName)
   {
     if (!Running) return;
+    var latenessTicks = MsToTicks(Math.Max(0, lateness) * 1000d);
     lock (Sync)
     {
       if (!Running) return;
       var row = RuntimeAt(Stopwatch.GetTimestamp());
       row.PokeCount++;
       if (restored) row.RestoredPokes++;
-      row.PokeDelay.Add(MsToTicks(Math.Max(0, lateness) * 1000d), 0);
+      row.PokeDelay.Add(latenessTicks, 0);
+      if (restored) row.RestoredPokeDelay.Add(latenessTicks, 0);
+      else row.RegularPokeDelay.Add(latenessTicks, 0);
+
+      var name = pokeName ?? "";
+      if (name.Length > MaxPokeLatenessNameChars)
+      {
+        PokeLatenessOverflow.Add(latenessTicks, restored);
+      }
+      else if (!PokeLatenessByName.TryGetValue(name, out var totals))
+      {
+        if (PokeLatenessByName.Count >= MaxPokeLatenessNames)
+          PokeLatenessOverflow.Add(latenessTicks, restored);
+        else
+        {
+          PokeLatenessByName[name] = totals = new PokeLatenessTotals();
+          totals.Add(latenessTicks, restored);
+        }
+      }
+      else totals.Add(latenessTicks, restored);
     }
   }
 
@@ -1456,6 +1508,12 @@ internal static class EwpProfiler
         ClientOwnedWrites.Values.Sum(x => x.InjectDataWrites + x.OtherSyncedWrites) +
         "; effective injectData writes: " + ClientOwnedWrites.Values.Sum(x => x.InjectDataWrites) +
         "; rules: " + ClientOwnedWrites.Count,
+      "Poke lateness groups: " + PokeLatenessByName.Count +
+        "; regular dispatches: " +
+        (PokeLatenessByName.Values.Sum(x => x.Regular.Count) + PokeLatenessOverflow.Regular.Count) +
+        "; restored dispatches: " +
+        (PokeLatenessByName.Values.Sum(x => x.Restored.Count) + PokeLatenessOverflow.Restored.Count) +
+        "; overflow dispatches: " + PokeLatenessOverflow.Count,
       "Saved-data: idle checks=" + SavedDataIdleChecks + "; cooldown checks=" + SavedDataCooldownChecks +
         "; write attempts=" + SavedDataAttempts + "; completed=" + SavedDataSuccesses +
         "; last database entries=" + SavedDataLastEntries + "; last UTF-8 bytes=" + SavedDataLastBytes +
@@ -1630,7 +1688,7 @@ internal static class EwpProfiler
           "\t" + Clean(row.Name) + "\t" + Clean(row.Rule) + "\t" + CostColumns(row.Totals));
     }
     Write("ProfilerSlowRootWork.tsv", rootWork);
-    var runtimeRows = new List<string> { "SecondSinceStart\tUpdates\tEwpLateUpdateTotalMs\tEwpLateUpdateAverageMs\tEwpLateUpdateMaxMs\tEwpLateUpdateP95BucketLowerMs\tEwpLateUpdateP99BucketLowerMs\tMaxUpdateStartIntervalMs\tGC0Delta\tGC1Delta\tGC2Delta\tConnectedPeers\tPokeQueueDepth\tPokeDispatches\tRestoredPokeDispatches\tPokeLatenessMaxMs\tPokeLatenessP95BucketLowerMs" };
+    var runtimeRows = new List<string> { "SecondSinceStart\tUpdates\tEwpLateUpdateTotalMs\tEwpLateUpdateAverageMs\tEwpLateUpdateMaxMs\tEwpLateUpdateP95BucketLowerMs\tEwpLateUpdateP99BucketLowerMs\tMaxUpdateStartIntervalMs\tGC0Delta\tGC1Delta\tGC2Delta\tConnectedPeers\tPokeQueueDepth\tPokeDispatches\tRestoredPokeDispatches\tPokeLatenessMaxMs\tPokeLatenessP95BucketLowerMs\tRegularPokeLatenessMaxMs\tRegularPokeLatenessP95BucketLowerMs\tRestoredPokeLatenessMaxMs\tRestoredPokeLatenessP95BucketLowerMs" };
     foreach (var pair in RuntimeSeconds)
     {
       var row = pair.Value;
@@ -1640,9 +1698,31 @@ internal static class EwpProfiler
         "\t" + row.Updates.Percentile(.99) + "\t" + Num(Ms(row.MaxUpdateInterval)) +
         "\t" + row.Gc0 + "\t" + row.Gc1 + "\t" + row.Gc2 + "\t" +
         row.Peers + "\t" + row.QueueDepth + "\t" + row.PokeCount + "\t" +
-        row.RestoredPokes + "\t" + Num(Ms(row.PokeDelay.Max)) + "\t" + row.PokeDelay.Percentile(.95));
+        row.RestoredPokes + "\t" + Num(Ms(row.PokeDelay.Max)) + "\t" + row.PokeDelay.Percentile(.95) +
+        "\t" + Num(Ms(row.RegularPokeDelay.Max)) + "\t" + row.RegularPokeDelay.Percentile(.95) +
+        "\t" + Num(Ms(row.RestoredPokeDelay.Max)) + "\t" + row.RestoredPokeDelay.Percentile(.95));
     }
     Write("ProfilerRuntime.tsv", runtimeRows);
+    // Per-name segment aggregates use the same bounded histogram as Runtime.
+    // The explicit overflow bucket preserves ALL dispatches after the name cap.
+    var pokeLatenessRows = new List<string> {
+      "PokeName\tNameGroup\tTimerSource\tDispatches\tTotalLatenessMs\tAverageLatenessMs\tMaxLatenessMs\tP50BucketLowerMs\tP95BucketLowerMs\tP99BucketLowerMs"
+    };
+    foreach (var kv in PokeLatenessByName.OrderByDescending(x => x.Value.Count)
+      .ThenBy(x => x.Key, StringComparer.Ordinal))
+    {
+      if (kv.Value.Regular.Count > 0)
+        pokeLatenessRows.Add(PokeLatenessRow(kv.Key, "named", "regular", kv.Value.Regular));
+      if (kv.Value.Restored.Count > 0)
+        pokeLatenessRows.Add(PokeLatenessRow(kv.Key, "named", "restored", kv.Value.Restored));
+    }
+    if (PokeLatenessOverflow.Regular.Count > 0)
+      pokeLatenessRows.Add(PokeLatenessRow("(other poke names)", "overflow",
+        "regular", PokeLatenessOverflow.Regular));
+    if (PokeLatenessOverflow.Restored.Count > 0)
+      pokeLatenessRows.Add(PokeLatenessRow("(other poke names)", "overflow",
+        "restored", PokeLatenessOverflow.Restored));
+    Write("ProfilerPokeLateness.tsv", pokeLatenessRows);
     var manualMarks = new List<string> { "SecondSinceStart\tUtcTime\tGermanyTime\tLabel" };
     foreach (var mark in Markers)
       manualMarks.Add(Num(mark.ElapsedTicks / (double)Stopwatch.Frequency) + "\t" +
