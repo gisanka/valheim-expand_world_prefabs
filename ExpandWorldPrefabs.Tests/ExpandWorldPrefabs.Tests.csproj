@@ -24,29 +24,35 @@
 
   <ItemGroup>
     <Reference Include="BepInEx">
-      <HintPath>$(BepInExDir)BepInEx.dll</HintPath>
+      <HintPath>$(BepInExDir)\BepInEx.dll</HintPath>
     </Reference>
     <Reference Include="UnityEngine">
-      <HintPath>$(ManagedDir)UnityEngine.dll</HintPath>
+      <HintPath>$(ManagedDir)\UnityEngine.dll</HintPath>
     </Reference>
     <Reference Include="UnityEngine.CoreModule">
-      <HintPath>$(ManagedDir)UnityEngine.CoreModule.dll</HintPath>
+      <HintPath>$(ManagedDir)\UnityEngine.CoreModule.dll</HintPath>
     </Reference>
     <Reference Include="assembly_utils">
-      <HintPath>$(ManagedDir)assembly_utils.dll</HintPath>
+      <HintPath>$(ManagedDir)\assembly_utils.dll</HintPath>
     </Reference>
     <Reference Include="assembly_valheim" Publicize="true">
-      <HintPath>$(ManagedDir)assembly_valheim.dll</HintPath>
+      <HintPath>$(ManagedDir)\assembly_valheim.dll</HintPath>
     </Reference>
     <Reference Include="YamlDotNet">
-      <HintPath>$(LibsDir)YamlDotNet.dll</HintPath>
+      <HintPath>$(LibsDir)\YamlDotNet.dll</HintPath>
     </Reference>
     <Reference Include="0Harmony">
-      <HintPath>$(BepInExDir)0Harmony.dll</HintPath>
+      <HintPath>$(BepInExDir)\0Harmony.dll</HintPath>
     </Reference>
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\ExpandWorldPrefabs\ExpandWorldPrefabs.csproj" />
+    <ProjectReference Include="..\tools\TestAssemblyPatcher\TestAssemblyPatcher.csproj" ReferenceOutputAssembly="false" Private="false" OutputItemType="TestAssemblyPatcher" />
   </ItemGroup>
+  <!-- Run after copy-local; the production project continues to reference the unmodified game DLL. -->
+  <Target Name="PrepareValheimTestAssembly" AfterTargets="CopyFilesToOutputDirectory" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'@(TestAssemblyPatcher)' == ''" Text="TestAssemblyPatcher output could not be resolved." />
+    <Exec Command="dotnet &quot;@(TestAssemblyPatcher)&quot; &quot;$(TargetDir)assembly_valheim.dll&quot;" />
+  </Target>
 </Project>
