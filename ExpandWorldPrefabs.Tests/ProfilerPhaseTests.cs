@@ -87,7 +87,7 @@ public class ProfilerPhaseTests
     Assert.That(metadata!.Name + " " + metadata.Version,
       Is.EqualTo("Expand World Prefabs 1.68"));
     Assert.That(EWP.VERSION, Is.EqualTo("1.68"));
-    Assert.That(EwpProfiler.ProfilerVersion, Is.EqualTo("1.18"));
+    Assert.That(EwpProfiler.ProfilerVersion, Is.EqualTo("1.19"));
   }
 
   [Test]
@@ -340,7 +340,7 @@ public class ProfilerPhaseTests
     Start("runtime");
     var now = System.Diagnostics.Stopwatch.GetTimestamp();
     EwpProfiler.RecordUpdate(now, now + System.Diagnostics.Stopwatch.Frequency / 100);
-    EwpProfiler.RecordPokeDispatch(0.25, true);
+    EwpProfiler.RecordPokeDispatch(0.25, true, "restored-test");
     Assert.That(EwpProfiler.Mark("manual-item-spawn"), Is.True);
     Assert.That(EwpProfiler.Stop("test-report"), Is.True);
     var runtime = File.ReadAllLines(Path.Combine(directory, "runtime", "ProfilerRuntime.tsv"));
@@ -350,6 +350,89 @@ public class ProfilerPhaseTests
       "A restored poke must be counted without claiming a trace origin.");
     var markers = File.ReadAllText(Path.Combine(directory, "runtime", "ProfilerMarkers.tsv"));
     Assert.That(markers, Does.Contain("manual-item-spawn"));
+  }
+
+  [Test]
+  public void PokeLatenessSplitsTimerSourcesAndKeepsExistingRuntimeColumns()
+  {
+    Start("poke-lateness");
+    EwpProfiler.RecordPokeDispatch(0.125, false, "rg346•wake");
+    EwpProfiler.RecordPokeDispatch(0.250, false, "rg346•wake");
+    EwpProfiler.RecordPokeDispatch(5.0, true, "rg346•wake");
+    EwpProfiler.RecordPokeDispatch(-1.0, false, "another-poke");
+    Assert.That(EwpProfiler.Stop("poke-report"), Is.True);
+
+    var output = Path.Combine(directory, "poke-lateness");
+    var rows = File.ReadAllLines(Path.Combine(output, "ProfilerPokeLateness.tsv"))
+      .Select(line => line.Split('\t')).ToArray();
+    Assert.That(rows, Has.Length.EqualTo(4));
+    Assert.That(rows[0], Is.EqualTo(new[] { "PokeName", "NameGroup", "TimerSource",
+      "Dispatches", "TotalLatenessMs", "AverageLatenessMs", "MaxLatenessMs",
+      "P50BucketLowerMs", "P95BucketLowerMs", "P99BucketLowerMs" }));
+    var regular = rows.Single(row => row[0] == "rg346•wake" && row[2] == "regular");
+    var restored = rows.Single(row => row[0] == "rg346•wake" && row[2] == "restored");
+    var other = rows.Single(row => row[0] == "another-poke");
+    Assert.That(regular[1], Is.EqualTo("named"));
+    Assert.That(regular[3], Is.EqualTo("2"));
+    Assert.That(double.Parse(regular[4], CultureInfo.InvariantCulture), Is.EqualTo(375).Within(.01));
+    Assert.That(double.Parse(regular[6], CultureInfo.InvariantCulture), Is.EqualTo(250).Within(.01));
+    Assert.That(restored[3], Is.EqualTo("1"));
+    Assert.That(double.Parse(restored[6], CultureInfo.InvariantCulture), Is.EqualTo(5000).Within(.01));
+    Assert.That(other[2], Is.EqualTo("regular"));
+    Assert.That(other[6], Is.EqualTo("0"), "Negative lateness is clamped to zero.");
+    foreach (var row in rows.Skip(1))
+      Assert.That(double.Parse(row[8], CultureInfo.InvariantCulture),
+        Is.LessThanOrEqualTo(double.Parse(row[6], CultureInfo.InvariantCulture) + .01),
+        "The approximate P95 lower bucket must not exceed the actual maximum.");
+
+    var runtime = File.ReadAllLines(Path.Combine(output, "ProfilerRuntime.tsv"))
+      .Select(line => line.Split('\t')).ToArray();
+    var header = runtime[0];
+    Assert.That(header[13], Is.EqualTo("PokeDispatches"));
+    Assert.That(header[14], Is.EqualTo("RestoredPokeDispatches"));
+    Assert.That(header[15], Is.EqualTo("PokeLatenessMaxMs"));
+    Assert.That(header[16], Is.EqualTo("PokeLatenessP95BucketLowerMs"));
+    Assert.That(header[17], Is.EqualTo("RegularPokeLatenessMaxMs"));
+    Assert.That(header[19], Is.EqualTo("RestoredPokeLatenessMaxMs"));
+    Assert.That(runtime.Skip(1).Sum(row => long.Parse(row[13], CultureInfo.InvariantCulture)), Is.EqualTo(4));
+    Assert.That(runtime.Skip(1).Sum(row => long.Parse(row[14], CultureInfo.InvariantCulture)), Is.EqualTo(1));
+    Assert.That(runtime.Skip(1).Max(row => double.Parse(row[15], CultureInfo.InvariantCulture)), Is.EqualTo(5000).Within(.01));
+    Assert.That(runtime.Skip(1).Max(row => double.Parse(row[17], CultureInfo.InvariantCulture)), Is.EqualTo(250).Within(.01));
+    Assert.That(runtime.Skip(1).Max(row => double.Parse(row[19], CultureInfo.InvariantCulture)), Is.EqualTo(5000).Within(.01));
+    var summary = File.ReadAllText(Path.Combine(output, "ProfilerSummary.txt"));
+    Assert.That(summary, Does.Contain("Poke lateness groups: 2; regular dispatches: 3; restored dispatches: 1; overflow dispatches: 0"));
+
+    Start("poke-lateness-reset");
+    Assert.That(EwpProfiler.Stop("poke-report"), Is.True);
+    Assert.That(File.ReadAllLines(Path.Combine(directory, "poke-lateness-reset",
+      "ProfilerPokeLateness.tsv")), Has.Length.EqualTo(1));
+  }
+
+  [Test]
+  public void PokeLatenessNameLimitPreservesExcessDispatchesInModeSpecificOverflow()
+  {
+    Start("poke-lateness-overflow");
+    for (var i = 0; i < 1024; i++)
+      EwpProfiler.RecordPokeDispatch(0.001, false, "poke-" + i);
+    EwpProfiler.RecordPokeDispatch(2, false, "late-new-name");
+    EwpProfiler.RecordPokeDispatch(4, true, "late-new-name");
+    EwpProfiler.RecordPokeDispatch(3, true, new string('x', 300));
+    Assert.That(EwpProfiler.Stop("poke-report"), Is.True);
+
+    var rows = File.ReadAllLines(Path.Combine(directory, "poke-lateness-overflow",
+      "ProfilerPokeLateness.tsv")).Skip(1).Select(line => line.Split('\t')).ToArray();
+    Assert.That(rows, Has.Length.EqualTo(1026), "1024 known names and both overflow sources.");
+    var overflow = rows.Where(row => row[1] == "overflow").ToArray();
+    Assert.That(overflow, Has.Length.EqualTo(2));
+    Assert.That(overflow.Single(row => row[2] == "regular")[3], Is.EqualTo("1"));
+    Assert.That(overflow.Single(row => row[2] == "restored")[3], Is.EqualTo("2"));
+    Assert.That(double.Parse(overflow.Single(row => row[2] == "restored")[6],
+      CultureInfo.InvariantCulture), Is.EqualTo(4000).Within(.01));
+    Assert.That(rows.Sum(row => long.Parse(row[3], CultureInfo.InvariantCulture)), Is.EqualTo(1027));
+    var summary = File.ReadAllText(Path.Combine(directory,
+      "poke-lateness-overflow", "ProfilerSummary.txt"));
+    Assert.That(summary, Does.Contain(
+      "Poke lateness groups: 1024; regular dispatches: 1025; restored dispatches: 2; overflow dispatches: 3"));
   }
 
   [Test]

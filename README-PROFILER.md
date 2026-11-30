@@ -80,15 +80,28 @@ effective `injectData` and other synced data writes; `TotalWrites` is their
 sum. No ZDO IDs, peer IDs, field values or individual events are recorded.
 A write counted here does **not** establish that a later network sync overwrote
 the value. The file always has a header, even with no matches.
-3. `ProfilerRules.tsv` — **all scoped phases** (not only rules). Filter `Kind=rule` for successfully selected rule execution; `Kind=rule-condition-objects` / `rule-condition-excluded` for expensive checks of candidate rules *even when their conditions did not pass*. Columns: count, inclusive/exclusive, average, max, approximate p50/p95/p99.
-4. `ProfilerSearches.tsv` — search owner context, operation, global/sector selection, calls, aggregate/max wall time, evaluated candidate visits, filter passes, result IDs or predicate outcome, zero-match calls, candidate-visits-per-result/filter-pass (NA if denominator zero), observed radius range. Predicate methods return a boolean (not number of objects).
-5. `ProfilerChains.tsv` — trace ID, origin rule if known, sum of instrumented **exclusive** wall-clock work, span/rule/deferred/search counts, candidate visits, queued targets and max span. This is *not* elapsed real time between asynchronous schedule and execution.
-6. `ProfilerDirectRules.tsv` — per actual rule-context sum of exclusive slices, including search work during candidate-rule conditions.
-7. `ProfilerCausedRules.tsv` — aggregated causal cost for each known original rule across its chains, including delayed descendants; unidentified timer origins are excluded.
-8. `ProfilerSlowEvents.tsv` — bounded individual scopes over threshold (or threshold / 4 in detailed mode), with IDs and parent ID, relative timestamp. Captures threshold-qualified slow calls even when detailed mode is off.
-9. `ProfilerTimeline.tsv` — elapsed-second bucket, sum of top-level instrumented scope wall times and longest top-level scope, plus search wall-time, visits and filter passes per second. Added `PlayerJoins` and `PlayerLeaves` marker counts.
-10. `ProfilerPlayerEvents.tsv` — all actual player joins and disconnects occurring during this segment: join ordinal (server-session connection number), Player-ZDO identity, elapsed time in milliseconds and seconds, UTC and Europe/Berlin clock time. No player names or addresses are stored. A long scope is counted at its **completion** second (not apportioned among seconds).
-11. `ProfilerPhases.tsv` — complete EWP update phase durations, grouped by completion second: `SecondSinceStart`, `Phase`, `Calls`, `TotalWallMs`, `MaxCallMs`. Phases are `created`, `changed`, `spawn`, `remove`, `pokes`, `exec`, `rpc`, `terrain`, `owner` and `saved-data`. They wrap HandleCreated, HandleChanged, the respective delayed queues, and DataStorage.SaveSavedData. All executed calls, including empty queue checks, are counted while the profiler is active. Whole-capture phase aggregates also appear in `ProfilerRules.tsv` under `Kind=tick`. These inclusive durations contain nested rule/search work and must not be added to those costs; they measure processing, not configured delays or queue waiting. Phase values include all scripts, not just Enigma paths. `TerrainSnapshot.Execute` remains outside these ten phase scopes.
+3. `ProfilerPokeLateness.tsv` — bounded per-name timer-poke lateness
+aggregates separated into `regular` and `restored` sources. Columns include
+dispatch count, total/average/maximum lateness and approximate p50/p95/p99
+lower histogram bounds. Only dispatched timer pokes whose target ZDO still
+exists are counted. The first 1,024 distinct names of at most 256 characters
+are individually retained per segment; later or longer names are folded
+into explicit `NameGroup=overflow` totals, separately for both sources.
+No per-poke events or target ZDO IDs are retained. The name identifies the
+late recipient, **not necessarily the reason it was delayed**. Values are
+based on Valheim network time and cannot measure delays of timers that have
+not yet dispatched. `ProfilerRuntime.tsv` retains all existing columns and
+appends four regular/restored max and approximate p95 columns for each
+one-second bucket.
+4. `ProfilerRules.tsv` — **all scoped phases** (not only rules). Filter `Kind=rule` for successfully selected rule execution; `Kind=rule-condition-objects` / `rule-condition-excluded` for expensive checks of candidate rules *even when their conditions did not pass*. Columns: count, inclusive/exclusive, average, max, approximate p50/p95/p99.
+5. `ProfilerSearches.tsv` — search owner context, operation, global/sector selection, calls, aggregate/max wall time, evaluated candidate visits, filter passes, result IDs or predicate outcome, zero-match calls, candidate-visits-per-result/filter-pass (NA if denominator zero), observed radius range. Predicate methods return a boolean (not number of objects).
+6. `ProfilerChains.tsv` — trace ID, origin rule if known, sum of instrumented **exclusive** wall-clock work, span/rule/deferred/search counts, candidate visits, queued targets and max span. This is *not* elapsed real time between asynchronous schedule and execution.
+7. `ProfilerDirectRules.tsv` — per actual rule-context sum of exclusive slices, including search work during candidate-rule conditions.
+8. `ProfilerCausedRules.tsv` — aggregated causal cost for each known original rule across its chains, including delayed descendants; unidentified timer origins are excluded.
+9. `ProfilerSlowEvents.tsv` — bounded individual scopes over threshold (or threshold / 4 in detailed mode), with IDs and parent ID, relative timestamp. Captures threshold-qualified slow calls even when detailed mode is off.
+10. `ProfilerTimeline.tsv` — elapsed-second bucket, sum of top-level instrumented scope wall times and longest top-level scope, plus search wall-time, visits and filter passes per second. Added `PlayerJoins` and `PlayerLeaves` marker counts.
+11. `ProfilerPlayerEvents.tsv` — all actual player joins and disconnects occurring during this segment: join ordinal (server-session connection number), Player-ZDO identity, elapsed time in milliseconds and seconds, UTC and Europe/Berlin clock time. No player names or addresses are stored. A long scope is counted at its **completion** second (not apportioned among seconds).
+12. `ProfilerPhases.tsv` — complete EWP update phase durations, grouped by completion second: `SecondSinceStart`, `Phase`, `Calls`, `TotalWallMs`, `MaxCallMs`. Phases are `created`, `changed`, `spawn`, `remove`, `pokes`, `exec`, `rpc`, `terrain`, `owner` and `saved-data`. They wrap HandleCreated, HandleChanged, the respective delayed queues, and DataStorage.SaveSavedData. All executed calls, including empty queue checks, are counted while the profiler is active. Whole-capture phase aggregates also appear in `ProfilerRules.tsv` under `Kind=tick`. These inclusive durations contain nested rule/search work and must not be added to those costs; they measure processing, not configured delays or queue waiting. Phase values include all scripts, not just Enigma paths. `TerrainSnapshot.Execute` remains outside these ten phase scopes.
 
 **YAML source lookup (Profiler 1.14):** `ProfilerRuleSources.tsv` maps the
 unchanged `RuleIdentity` to `SourceFile` (relative to BepInEx/config),
