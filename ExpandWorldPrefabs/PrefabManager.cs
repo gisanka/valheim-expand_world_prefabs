@@ -22,11 +22,12 @@ public class Manager
       if (info == null && infos == null) info = InfoSelector.SelectGlobalFallback(type, args, f, pos, remove);
     }
 
+    var multiple = infos != null && (info != null || infos.Length > 1);
     if (info != null)
-      HandleGlobal(info, f, pos, remove);
+      HandleGlobal(info, multiple ? f.CopyForRule() : f, pos, remove);
     if (infos != null)
       foreach (var i in infos)
-        HandleGlobal(i, f, pos, remove);
+        HandleGlobal(i, multiple ? f.CopyForRule() : f, pos, remove);
   }
   private static void HandleGlobal(Rule info, Functions f, Vector3 pos, bool remove)
   {
@@ -38,7 +39,7 @@ public class Manager
         var chance = info.Chance.Get(f);
         if (chance != null && chance < 1f)
         {
-          if (UnityEngine.Random.value > chance)
+          if (UnityEngine.Random.value > chance || chance <= 0f)
             return;
         }
       }
@@ -82,12 +83,13 @@ public class Manager
     }
     if (info == null && infos == null) return false;
 
+    var multiple = infos != null && (info != null || infos.Length > 1);
     bool ret = false;
     if (info != null)
-      ret |= Handle(info, f, zdo);
+      ret |= Handle(info, multiple ? f.CopyWithSharedInventory() : f, zdo);
     if (infos != null)
       foreach (var i in infos)
-        ret |= Handle(i, f, zdo);
+        ret |= Handle(i, multiple ? f.CopyWithSharedInventory() : f, zdo);
     return ret;
   }
 
@@ -101,7 +103,7 @@ public class Manager
         var chance = info.Chance.Get(f);
         if (chance != null && chance < 1f)
         {
-          if (UnityEngine.Random.value > chance)
+          if (UnityEngine.Random.value > chance || chance <= 0f)
             return false;
         }
       }
@@ -161,17 +163,32 @@ public class Manager
       {
         using var writingProfile = EwpProfiler.Begin("data-write", info.ProfilerKey);
         ZdoEntry entry = new(zdo);
-        entry.Load(data, f, zdo);
-        hasSyncedDataChanges = entry.HasSyncedChanges();
+        hasSyncedDataChanges = entry.LoadForInjection(data, f, zdo);
         if (hasSyncedDataChanges)
         {
           if (info.TriggerRules)
             HandleChanged.QueueData(zdo, entry);
           var ownerAtWrite = EwpProfiler.Active ? zdo.GetOwner() : 0L;
+          var position = zdo.m_position;
+          var rotation = zdo.m_rotation;
           entry.Write(zdo);
           // Count successful synced EWP writes made while a connected client
           // owns the object. Later owner changes/revision bumps are separate.
           EwpProfiler.RecordClientOwnedDataWrite(info.ProfilerKey, inject, ownerAtWrite);
+          // Direct rotation writes and non-owner movement may not mark the save dirty.
+          if (zdo.Persistent && (!position.Equals(zdo.m_position) || !rotation.Equals(zdo.m_rotation)))
+          {
+            var game = Game.instance;
+            if (game && game.PortalPrefabHash.Contains(zdo.GetPrefab()))
+              ZDOMan.instance.SetDirtyPortals();
+            else
+            {
+              ZDOMan.instance.SetDirtySector(zdo);
+              // If the game is unavailable, the save category cannot be determined.
+              if (!game)
+                ZDOMan.instance.SetDirtyPortals();
+            }
+          }
         }
         else
           entry.WriteServer(zdo);

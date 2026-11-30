@@ -35,7 +35,7 @@ public class DelayedPoke
   {
     using var profiling = EwpProfiler.Begin("poke-add", poke.Filter.ProfilerFilter);
     var chance = poke.Chance?.Get(f) ?? 1f;
-    if (chance < 1f && Random.value > chance)
+    if (chance < 1f && (Random.value > chance || chance <= 0f))
       return;
 
     var delay = poke.Delay?.Get(f) ?? 0f;
@@ -58,12 +58,9 @@ public class DelayedPoke
     if (poke.HasPrefab)
     {
       var random = poke.Random?.GetBool(f) == true;
-      var zdos = ObjectsFiltering.GetNearby(poke.Limit?.Get(f) ?? 0, poke.Filter, pos, rot, f, zdo, random).ToList();
-      if (connected)
-      {
-        var connectedZdos = new HashSet<ZDOID>(SupportAttach.GetConnnected(zdo));
-        zdos.RemoveAll(id => !connectedZdos.Contains(id));
-      }
+      var limit = poke.Limit?.Get(f) ?? 0;
+      var connectedZdos = connected ? new HashSet<ZDOID>(SupportAttach.GetConnnected(zdo)) : null;
+      var zdos = ObjectsFiltering.GetNearby(limit, poke.Filter, pos, rot, f, zdo, random, connectedZdos).ToList();
       if (zdos.Count == 0) return;
       f.SetPokeTargets(poke.Slot, zdos);
       var args = poke.GetArgs(f);
@@ -91,7 +88,7 @@ public class DelayedPoke
   {
     using var profiling = EwpProfiler.Begin("poke-add-global", poke.Filter.ProfilerFilter);
     var chance = poke.Chance?.Get(f) ?? 1f;
-    if (chance < 1f && Random.value > chance)
+    if (chance < 1f && (Random.value > chance || chance <= 0f))
       return;
 
     var delay = poke.Delay?.Get(f) ?? 0f;

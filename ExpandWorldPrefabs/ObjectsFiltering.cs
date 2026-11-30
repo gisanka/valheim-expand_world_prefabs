@@ -32,6 +32,9 @@ public class ObjectsFiltering
     return results;
   }
   public static ZDOID[] GetNearby(int limit, Object objects, Vector3 pos, Quaternion rot, Functions f, ZDOID? self, bool random)
+    => GetNearby(limit, objects, pos, rot, f, self, random, null);
+
+  internal static ZDOID[] GetNearby(int limit, Object objects, Vector3 pos, Quaternion rot, Functions f, ZDOID? self, bool random, HashSet<ZDOID>? connected)
   {
     objects.Roll(f, pos, rot);
     var maxRadius = objects.MaxDistance;
@@ -40,30 +43,23 @@ public class ObjectsFiltering
     if (maxRadius > 10000)
     {
       var zdos = ZDOMan.instance.m_objectsByID.Values;
-      results = GetObjects(limit, zdos, objects, f, self, random, search);
+      results = GetObjects(limit, zdos, objects, f, self, random, connected, search);
     }
     else
     {
       var zdoLists = GetSectorIndices(objects);
-      results = GetObjects(limit, zdoLists, objects, f, self, random, search);
+      results = GetObjects(limit, zdoLists.SelectMany(z => z), objects, f, self, random, connected, search);
     }
     if (search != null) search.Returned = results.Length;
     return results;
   }
-  private static ZDOID[] GetObjects(int limit, List<List<ZDO>> zdoLists, Object objects, Functions f, ZDOID? self, bool random, EwpProfiler.SearchContext? search)
-  {
-    var query = search == null
-      ? zdoLists.SelectMany(z => z).Where(z => objects.IsValid(z, f, self))
-      : zdoLists.SelectMany(z => z).Where(z => EwpProfiler.Inspect(search, objects.IsValid(z, f, self)));
-    if (limit > 0)
-      query = random ? query.OrderBy(_ => Random.value).Take(limit) : query.OrderBy(z => Utils.DistanceXZ(z.m_position, objects.CachedPosition)).Take(limit);
-    return [.. query.Select(z => z.m_uid)];
-  }
-  private static ZDOID[] GetObjects(int limit, Dictionary<ZDOID, ZDO>.ValueCollection zdos, Object objects, Functions f, ZDOID? self, bool random, EwpProfiler.SearchContext? search)
+  internal static ZDOID[] GetObjects(int limit, IEnumerable<ZDO> zdos, Object objects, Functions f, ZDOID? self, bool random, HashSet<ZDOID>? connected, EwpProfiler.SearchContext? search = null)
   {
     var query = search == null
       ? zdos.Where(z => objects.IsValid(z, f, self))
       : zdos.Where(z => EwpProfiler.Inspect(search, objects.IsValid(z, f, self)));
+    if (connected != null)
+      query = query.Where(z => connected.Contains(z.m_uid));
     if (limit > 0)
       query = random ? query.OrderBy(_ => Random.value).Take(limit) : query.OrderBy(z => Utils.DistanceXZ(z.m_position, objects.CachedPosition)).Take(limit);
     return [.. query.Select(z => z.m_uid)];
