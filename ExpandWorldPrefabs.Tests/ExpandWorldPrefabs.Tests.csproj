@@ -46,7 +46,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\ExpandWorldPrefabs\ExpandWorldPrefabs.csproj" AdditionalProperties="EwpSkipCopyDll=true" />
+    <ProjectReference Include="..\ExpandWorldPrefabs\ExpandWorldPrefabs.csproj" />
     <ProjectReference Include="..\tools\TestAssemblyPatcher\TestAssemblyPatcher.csproj" ReferenceOutputAssembly="false" Private="false" OutputItemType="TestAssemblyPatcher" />
   </ItemGroup>
   <!-- The net48 project and BepInEx can resolve the game Harmony DLL as a dependency. -->
