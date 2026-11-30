@@ -233,6 +233,7 @@ public class Manager
     if (info.Swaps == null && info.WeightedSwaps == null && !regenerateOriginal) return;
     var current = new DataEntry(zdo);
     current.LoadServerData(zdo);
+    current.ByteArrays?.Remove(PokeTimers.StorageHash);
     var data = DataHelper.Merge(current, customData);
     if (weightedSwap != null)
       DelayedSpawn.Add(weightedSwap, zdo, data, f);

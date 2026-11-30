@@ -149,7 +149,7 @@ internal static class TerrainManager
   {
     if (bytes == null) return false;
     var package = new ZPackage(Utils.Decompress(bytes));
-    return package.ReadInt() == 1 && package.ReadInt() == operations;
+    return (package.ReadInt() is 1 or 2) && package.ReadInt() == operations;
   }
 
   private static TerrainZoneResult ResetInZdo(Vector3 pos, float radius, Vector2s zone, ZDO zdo)
@@ -161,7 +161,8 @@ internal static class TerrainManager
     var change = false;
     var from = new ZPackage(Utils.Decompress(byteArray));
     var to = new ZPackage();
-    to.Write(from.ReadInt());
+    var version = from.ReadInt();
+    to.Write(2);
     to.Write(from.ReadInt() + 1);
     from.ReadVector3();
     to.Write(center);
@@ -220,6 +221,8 @@ internal static class TerrainManager
         from.ReadSingle();
       }
     }
+    // Snow increment timestamp.
+    to.Write(version > 1 ? from.ReadDouble() : 0.0);
     if (!change)
       return new(true, "nothing-in-radius");
     TerrainSync.Commit(zdo, Utils.Compress(to.GetArray()));
@@ -314,11 +317,11 @@ internal static class TerrainOperations
 
         var distance = Vector2.Distance(center, new Vector2(column, row));
         var strength = Mathf.Pow(1f - Mathf.Clamp01(distance / radius), 0.1f);
-        var color = terrain.m_hmap.GetPaintMask(column, row);
+        var index = row * pitch + column;
+        var color = terrain.m_modifiedPaint[index] ? terrain.m_paintMask[index] : terrain.m_hmap.GetPaintMask(column, row);
         var alpha = color.a;
         color = Color.Lerp(color, PaintColor(settings.m_paintType), strength);
         color.a = alpha;
-        var index = row * pitch + column;
         terrain.m_modifiedPaint[index] = true;
         terrain.m_paintMask[index] = color;
       }
