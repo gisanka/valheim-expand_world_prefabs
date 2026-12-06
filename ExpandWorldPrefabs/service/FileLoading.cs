@@ -160,8 +160,6 @@ public static class FileLoading
   {
     var modified = 0;
     var prefabs = false;
-    foreach (var failed in changes.Failed)
-      Log.Warning($"YAML reload skipped '{DisplayPath(failed.Path)}': {failed.Error}. Previous valid entries remain active (if any).");
     // This detector count is not proof of a valid parsed entry: failed parses
     // can also have an acknowledged hash in the existing reload pipeline.
     ExpandWorld.Prefab.StartupProfiler.Count("Unchanged file hashes (detector)", changes.Unchanged);
@@ -175,6 +173,8 @@ public static class FileLoading
       ExpandWorld.Prefab.StartupProfiler.Count("Retained in-memory entries (no detected change)",
         changes.Files.Count(path => !changedOrFailed.Contains(path) && Cache.Contains(path)));
     }
+    foreach (var failed in changes.Failed)
+      Log.Warning($"YAML reload skipped '{DisplayPath(failed.Path)}': {failed.Error}. Previous valid entries remain active (if any).");
     foreach (var file in changes.Changed)
     {
       Yaml.MixedFileEntries entries;
@@ -186,9 +186,12 @@ public static class FileLoading
           continue;
         }
         entries.ContentHash = file.Hash; // Hash of precisely the text snapshot that parsed successfully.
-        if (persistent != null && cacheable) persistent.Store(file, entries);
+        if (persistent != null)
+        {
+          if (cacheable) persistent.Store(file, entries);
+          else ExpandWorld.Prefab.StartupProfiler.Count("Persistent cache skipped: parser fallback");
+        }
       }
-      entries.ContentHash = file.Hash; // Hash of precisely the text snapshot that parsed successfully.
       Cache.Store(file.Path, entries);
       modified++;
       prefabs |= IsPrefabPath(file.Path);

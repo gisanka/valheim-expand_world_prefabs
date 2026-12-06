@@ -212,9 +212,10 @@ public class Yaml
 
   private static bool TryDeserializeNormalized(string text, out List<ExpandWorld.Prefab.RuleYaml> result)
   {
+    NormalizingParser? parser = null;
     try
     {
-      var parser = new NormalizingParser(text, conservative: true);
+      parser = new NormalizingParser(text, ExpandWorld.Prefab.StartupProfiler.Collecting, true);
       result = Deserializer().Deserialize<List<ExpandWorld.Prefab.RuleYaml>>(parser) ?? [];
       // The legacy normalizer traverses the entire stream, even if the
       // deserializer stops early. Let the reference path handle trailing events.
@@ -225,8 +226,10 @@ public class Yaml
     catch (Exception)
     {
       result = [];
+      ExpandWorld.Prefab.StartupProfiler.Count("Streaming parser fallback");
       return false;
     }
+    finally { ExpandWorld.Prefab.StartupProfiler.Count("Streaming parser inclusive ticks", parser?.Ticks ?? 0); }
   }
 
   private static string PreParse(string[] lines)

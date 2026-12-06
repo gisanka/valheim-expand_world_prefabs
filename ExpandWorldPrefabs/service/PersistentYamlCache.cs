@@ -56,19 +56,26 @@ internal sealed class PersistentYamlCache(string directory, bool streaming)
     entries = null!;
     try
     {
-      var bytes = ReadPayload(CachePath(file.Path), Identity(file.Path), Fingerprint(file), out _);
+      var bytes = ReadPayload(CachePath(file.Path), Identity(file.Path), Fingerprint(file), out var reason);
       if (bytes == null)
       {
+        StartupProfiler.Count("Persistent cache miss");
+        StartupProfiler.Count("Persistent cache miss: " + reason);
+        if (reason != "absent") StartupProfiler.Count("Persistent cache fallback");
         return false;
       }
       entries = YamlDtoBinary.Decode(bytes);
       if (!string.Equals(entries.ContentHash, file.Hash, StringComparison.Ordinal))
         throw new InvalidDataException("DTO content hash mismatch.");
+      StartupProfiler.Count("Persistent cache hit");
       return true;
     }
     catch (Exception)
     {
       entries = null!;
+      StartupProfiler.Count("Persistent cache miss");
+      StartupProfiler.Count("Persistent cache miss: read or decode error");
+      StartupProfiler.Count("Persistent cache fallback");
       return false;
     }
   }
@@ -100,6 +107,7 @@ internal sealed class PersistentYamlCache(string directory, bool streaming)
       reason = "size or truncation";
       if (length <= 0 || length != stream.Length - stream.Position) return null;
       var payload = reader.ReadBytes(length);
+      StartupProfiler.Count("Persistent cache bytes read", stream.Position);
       reason = "checksum";
       if (payload.Length != length || !Digest(payload).SequenceEqual(checksum)) return null;
       reason = "";
@@ -116,14 +124,17 @@ internal sealed class PersistentYamlCache(string directory, bool streaming)
     }
     catch (Exception)
     {
+      StartupProfiler.Count("Persistent cache serialization skipped");
       return;
     }
     try
     {
       Directory.CreateDirectory(directory);
       WritePayload(CachePath(file.Path), Identity(file.Path), Fingerprint(file), payload);
+      StartupProfiler.Count("Persistent cache bytes written", HeaderSize + payload.Length);
+      StartupProfiler.Count("Persistent cache writes");
     }
-    catch (Exception) { }
+    catch (Exception) { StartupProfiler.Count("Persistent cache write error"); }
   }
 
   private static void WritePayload(string path, byte[] identity, byte[] fingerprint, byte[] payload)
@@ -168,9 +179,9 @@ internal sealed class PersistentYamlCache(string directory, bool streaming)
         bool owned = hex && (parts.Length == 2 && parts[1] == "ewpc" || parts.Length == 4 && parts[1] == "ewpc" &&
           Guid.TryParseExact(parts[2], "N", out _) && parts[3] == "tmp");
         if (!owned || live.Contains(path) || File.GetLastWriteTimeUtc(path) >= cutoff) continue;
-        try { File.Delete(path); } catch (Exception) { }
+        try { File.Delete(path); StartupProfiler.Count("Persistent cache pruned"); } catch (Exception) { }
       }
     }
-    catch (Exception) { }
+    catch (Exception) { StartupProfiler.Count("Persistent cache cleanup error"); }
   }
 }

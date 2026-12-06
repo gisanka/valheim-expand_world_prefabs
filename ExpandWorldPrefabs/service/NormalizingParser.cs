@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using YamlDotNet.Core;
 using YamlDotNet.Core.Events;
@@ -6,7 +7,7 @@ using YamlDotNet.Core.Events;
 namespace Service;
 
 // One frame per open collection, and at most two pending synthetic events.
-internal sealed class NormalizingParser(string yaml, bool conservative = false) : IParser
+internal sealed class NormalizingParser(string yaml, bool measure = false, bool conservative = false) : IParser
 {
   private struct Frame(bool mapping)
   {
@@ -19,8 +20,17 @@ internal sealed class NormalizingParser(string yaml, bool conservative = false) 
   private readonly List<Frame> stack = new();
   private ParsingEvent? pendingValue, pendingEnd;
   public ParsingEvent? Current { get; private set; }
+  internal long Ticks { get; private set; }
 
   public bool MoveNext()
+  {
+    if (!measure) return Advance();
+    long start = Stopwatch.GetTimestamp();
+    try { return Advance(); }
+    finally { Ticks += Stopwatch.GetTimestamp() - start; }
+  }
+
+  private bool Advance()
   {
     if (pendingValue != null)
     {
