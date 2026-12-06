@@ -59,9 +59,9 @@ public class InfoSelector
       .Where(d => d.MaxAltitude == null || !d.MaxAltitude.TryGet(f, out var v) || v >= waterY)
       .Where(d => Helper.HasEveryGlobalKey(d.GlobalKeys, f))
       .Where(d => !Helper.HasAnyGlobalKey(d.BannedGlobalKeys, f))
-      .Where(d => DataStorage.HasEveryKey(d.Keys, f))
-      .Where(d => !DataStorage.HasAnyKey(d.BannedKeys, f))
-      .Where(d => d.Condition == null || d.Condition.Evaluate(f));
+      .Where(d => CheckSavedKeys(d, f))
+      .Where(d => CheckBannedKeys(d, f))
+      .Where(d => CheckCondition(d, f));
     // Minor optimization to resolve simpler checks first (not measured).
     linq = [.. linq];
     if (linq.Any(d => d.AltBiomes != null || d.BannedAltBiomes != null))
@@ -107,11 +107,11 @@ public class InfoSelector
     }
     if (checkObjects)
     {
-      linq = [.. linq.Where(d => d.Objects == null || ObjectsFiltering.HasNearby(d.ObjectsLimit, d.Objects, zdo, f))];
+      linq = [.. linq.Where(d => CheckRequiredObjects(d, zdo, f))];
     }
     if (checkBannedObjects)
     {
-      linq = [.. linq.Where(d => d.BannedObjects == null || ObjectsFiltering.HasNotNearby(d.BannedObjectsLimit, d.BannedObjects, zdo, f))];
+      linq = [.. linq.Where(d => CheckBannedObjects(d, zdo, f))];
     }
     if (checkAdmin)
     {
@@ -154,6 +154,41 @@ public class InfoSelector
     Rule[] result = [.. linq];
     return result.Length == 0 ? null : result;
   }
+  private static bool CheckSavedKeys(Rule rule, Functions f)
+  {
+    if (!rule.ProfileDetails || !EwpProfiler.Active) return DataStorage.HasEveryKey(rule.Keys, f);
+    using var profile = EwpProfiler.BeginRuleDetail(rule, "saved-keys");
+    return DataStorage.HasEveryKey(rule.Keys, f);
+  }
+  private static bool CheckBannedKeys(Rule rule, Functions f)
+  {
+    if (!rule.ProfileDetails || !EwpProfiler.Active) return !DataStorage.HasAnyKey(rule.BannedKeys, f);
+    using var profile = EwpProfiler.BeginRuleDetail(rule, "banned-keys");
+    return !DataStorage.HasAnyKey(rule.BannedKeys, f);
+  }
+  private static bool CheckCondition(Rule rule, Functions f)
+  {
+    if (rule.Condition == null) return true;
+    if (!rule.ProfileDetails || !EwpProfiler.Active) return rule.Condition.Evaluate(f);
+    using var profile = EwpProfiler.BeginRuleDetail(rule, "condition");
+    return rule.Condition.Evaluate(f);
+  }
+
+  private static bool CheckRequiredObjects(Rule rule, ZDO zdo, Functions f)
+  {
+    if (rule.Objects == null) return true;
+    if (!EwpProfiler.Active) return ObjectsFiltering.HasNearby(rule.ObjectsLimit, rule.Objects, zdo, f);
+    using var scope = EwpProfiler.Begin("rule-condition-objects", rule.ProfilerKey, rule.ProfilerKey);
+    return ObjectsFiltering.HasNearby(rule.ObjectsLimit, rule.Objects, zdo, f);
+  }
+  private static bool CheckBannedObjects(Rule rule, ZDO zdo, Functions f)
+  {
+    if (rule.BannedObjects == null) return true;
+    if (!EwpProfiler.Active) return ObjectsFiltering.HasNotNearby(rule.BannedObjectsLimit, rule.BannedObjects, zdo, f);
+    using var scope = EwpProfiler.Begin("rule-condition-excluded", rule.ProfilerKey, rule.ProfilerKey);
+    return ObjectsFiltering.HasNotNearby(rule.BannedObjectsLimit, rule.BannedObjects, zdo, f);
+  }
+
   private static bool CheckGroups(Rule d, string pid, long cid)
   {
     if (d.BannedGroups != null && d.BannedGroups.Any(group => Api.IsInGroup(pid, cid, group))) return false;
@@ -289,9 +324,9 @@ public class InfoSelector
       .Where(d => d.MaxAltitude == null || !d.MaxAltitude.TryGet(f, out var v) || v >= waterY)
       .Where(d => Helper.HasEveryGlobalKey(d.GlobalKeys, f))
       .Where(d => !Helper.HasAnyGlobalKey(d.BannedGlobalKeys, f))
-      .Where(d => DataStorage.HasEveryKey(d.Keys, f))
-      .Where(d => !DataStorage.HasAnyKey(d.BannedKeys, f))
-      .Where(d => d.Condition == null || d.Condition.Evaluate(f));
+      .Where(d => CheckSavedKeys(d, f))
+      .Where(d => CheckBannedKeys(d, f))
+      .Where(d => CheckCondition(d, f));
 
 
     Rule[] result = [.. linq];

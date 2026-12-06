@@ -31,7 +31,9 @@ public sealed class YamlFileCache
     // Leave the snapshot unset if either loader throws.
     appliedGroups = null;
     ExpandWorld.Prefab.ConfigManager.LoadFromFiles(prefabFiles, Project(prefabFiles, entries => entries.ConfigEntries));
-    ExpandWorld.Prefab.Loading.LoadFromFiles(prefabFiles, Project(prefabFiles, entries => entries.ScriptEntries));
+    ExpandWorld.Prefab.Loading.LoadFromFiles(prefabFiles,
+      Project(prefabFiles, entries => entries.ScriptEntries),
+      Project(prefabFiles, entries => entries));
     appliedGroups = ValueGroups.Snapshot();
   }
 
@@ -39,6 +41,6 @@ public sealed class YamlFileCache
     previous.Count != ValueGroups.Count || previous.Any(pair =>
       !ValueGroups.TryGet(pair.Key, out var values) || !pair.Value.SequenceEqual(values));
 
-  private Dictionary<string, List<T>> Project<T>(List<string> paths, Func<Yaml.MixedFileEntries, List<T>> select) =>
+  private Dictionary<string, T> Project<T>(List<string> paths, Func<Yaml.MixedFileEntries, T> select) =>
     paths.Where(files.ContainsKey).ToDictionary(path => path, path => select(files[path]), StringComparer.OrdinalIgnoreCase);
 }

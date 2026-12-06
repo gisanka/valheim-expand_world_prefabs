@@ -12,11 +12,16 @@ public class Manager
   public static void HandleGlobal(ActionType type, string[] args, Vector3 pos, bool remove)
   {
     if (!ZNet.instance.IsServer()) return;
+    using var profiling = EwpProfiler.BeginEvent(type, args, "(global)");
     Functions f = new("", args, pos);
-    var info = InfoSelector.SelectGlobalWeighted(type, args, f, pos, remove);
-    var infos = InfoSelector.SelectGlobalSeparate(type, args, f, pos, remove);
-    if (info == null && infos == null)
-      info = InfoSelector.SelectGlobalFallback(type, args, f, pos, remove);
+    Rule? info;
+    Rule[]? infos;
+    using (EwpProfiler.Begin("select-global", EwpProfiler.Active ? type.ToString() : ""))
+    {
+      info = InfoSelector.SelectGlobalWeighted(type, args, f, pos, remove);
+      infos = InfoSelector.SelectGlobalSeparate(type, args, f, pos, remove);
+      if (info == null && infos == null) info = InfoSelector.SelectGlobalFallback(type, args, f, pos, remove);
+    }
 
     var multiple = infos != null && (info != null || infos.Length > 1);
     if (info != null)
@@ -27,21 +32,25 @@ public class Manager
   }
   private static void HandleGlobal(Rule info, Functions f, Vector3 pos, bool remove)
   {
+    using var profiling = EwpProfiler.BeginRule(info);
     if (info.Chance != null)
     {
-      var chance = info.Chance.Get(f);
-      if (chance != null && chance < 1f)
+      using (EwpProfiler.BeginRuleDetail(info, "chance"))
       {
-        if (chance <= 0f || UnityEngine.Random.value > chance)
-          return;
+        var chance = info.Chance.Get(f);
+        if (chance != null && chance < 1f)
+        {
+          if (chance <= 0f || UnityEngine.Random.value > chance)
+            return;
+        }
       }
     }
 
     if (info.LogSources != null && Config.RuleLogging)
       RuleLog.Write(info.LogSources, f);
-    DelayedExec.Add(info, f);
+    using (EwpProfiler.BeginRuleDetail(info, "exec-queue")) DelayedExec.Add(info, f);
     if (info.Commands.Length > 0)
-      Commands.Run(info, f);
+      using (EwpProfiler.BeginRuleDetail(info, "commands")) Commands.Run(info, f);
     var weightedClientRpc = info.GetWeightedClientRpc(f);
     if (weightedClientRpc != null)
       weightedClientRpc.InvokeGlobal(f);
@@ -61,13 +70,18 @@ public class Manager
     // Already destroyed before.
     if (ZDOMan.instance.m_deadZDOs.ContainsKey(zdo.m_uid)) return false;
     if (!ZNet.instance.IsServer()) return false;
+    using var profiling = EwpProfiler.BeginEvent(type, args, EwpProfiler.Active ? zdo.m_prefab.ToString() : "");
     SupportAttach.SyncAttachedWorldTransform(zdo);
     var name = ZNetScene.instance.GetPrefab(zdo.m_prefab)?.name ?? "";
     ObjectFunctions f = new(name, args, zdo);
-    var info = InfoSelector.SelectWeighted(type, zdo, args, f);
-    var infos = InfoSelector.SelectSeparate(type, zdo, args, f);
-    if (info == null && infos == null)
-      info = InfoSelector.SelectFallback(type, zdo, args, f);
+    Rule? info;
+    Rule[]? infos;
+    using (EwpProfiler.Begin("select-local", EwpProfiler.Active ? type.ToString() : ""))
+    {
+      info = InfoSelector.SelectWeighted(type, zdo, args, f);
+      infos = InfoSelector.SelectSeparate(type, zdo, args, f);
+      if (info == null && infos == null) info = InfoSelector.SelectFallback(type, zdo, args, f);
+    }
     if (info == null && infos == null) return false;
 
     var multiple = infos != null && (info != null || infos.Length > 1);
@@ -82,13 +96,17 @@ public class Manager
 
   private static bool Handle(Rule info, ObjectFunctions f, ZDO zdo)
   {
+    using var profiling = EwpProfiler.BeginRule(info);
     if (info.Chance != null)
     {
-      var chance = info.Chance.Get(f);
-      if (chance != null && chance < 1f)
+      using (EwpProfiler.BeginRuleDetail(info, "chance"))
       {
-        if (chance <= 0f || UnityEngine.Random.value > chance)
-          return false;
+        var chance = info.Chance.Get(f);
+        if (chance != null && chance < 1f)
+        {
+          if (chance <= 0f || UnityEngine.Random.value > chance)
+            return false;
+        }
       }
     }
 
@@ -97,9 +115,9 @@ public class Manager
 
     if (info.LogSources != null && Config.RuleLogging)
       RuleLog.Write(info.LogSources, f);
-    DelayedExec.Add(info, f);
+    using (EwpProfiler.BeginRuleDetail(info, "exec-queue")) DelayedExec.Add(info, f);
     if (info.Commands.Length > 0)
-      Commands.Run(info, f);
+      using (EwpProfiler.BeginRuleDetail(info, "commands")) Commands.Run(info, f);
 
     var weightedObjectRpc = info.GetWeightedObjectRpc(f);
     if (weightedObjectRpc != null)
@@ -114,7 +132,8 @@ public class Manager
       ClientRpc(info.ClientRpcs, zdo, f);
 
     var remove = info.Remove?.GetBool(f) == true;
-    var data = DataHelper.Get(info.Data, f);
+    DataEntry? data;
+    using (EwpProfiler.BeginRuleDetail(info, "data-read")) data = DataHelper.Get(info.Data, f);
     var prefabOverride = remove ? null : data?.GetPrefabOverride(f, zdo.GetPrefab());
     var inject = info.InjectData ?? data?.CanBeInjected ?? false;
     var regenerate = prefabOverride.HasValue || (info.Regenerate && !inject);
@@ -143,15 +162,20 @@ public class Manager
       var hasSyncedDataChanges = false;
       if (data != null)
       {
+        using var writingProfile = EwpProfiler.Begin("data-write", info.ProfilerKey);
         ZdoEntry entry = new(zdo);
         hasSyncedDataChanges = entry.LoadForInjection(data, f, zdo);
         if (hasSyncedDataChanges)
         {
           if (info.TriggerRules)
             HandleChanged.QueueData(zdo, entry);
+          var ownerAtWrite = EwpProfiler.Active ? zdo.GetOwner() : 0L;
           var position = zdo.m_position;
           var rotation = zdo.m_rotation;
           entry.Write(zdo);
+          // Count successful synced EWP writes made while a connected client
+          // owns the object. Later owner changes/revision bumps are separate.
+          EwpProfiler.RecordClientOwnedDataWrite(info.ProfilerKey, inject, ownerAtWrite);
           var game = Game.instance;
           RegisterTransformChange(ZDOMan.instance, zdo, position, rotation, game ? game.PortalPrefabHash : null);
         }
@@ -253,7 +277,7 @@ public class Manager
       var connect = info.Connect?.Get(f);
       if (connect.HasValue)
         SupportAttach.Connect(entry, connect.Value);
-      var newZdo = DelayedSpawn.CreateObject(entry, false);
+      var newZdo = DelayedSpawn.CreateObject(entry, false, EwpProfiler.SpawnActive ? zdo.m_uid.ToString() : "");
       if (newZdo != null)
       {
         removeItems?.RemoveItems(f, newZdo);
@@ -349,6 +373,7 @@ public class Manager
   }
   public static void Poke(Rule info, ZDO zdo, Functions f)
   {
+    using var profiling = EwpProfiler.Begin("poke-build", info.ProfilerKey);
     var pos = zdo.m_position;
     var rot = zdo.GetRotation();
     if (info.LegacyPokes != null)
@@ -368,6 +393,7 @@ public class Manager
 
   public static void PokeGlobal(Rule info, Functions f, Vector3 pos)
   {
+    using var profiling = EwpProfiler.Begin("poke-build-global", info.ProfilerKey);
     if (info.LegacyPokes != null)
     {
       var zdos = ObjectsFiltering.GetNearby(info.PokeLimit, info.LegacyPokes, pos, Quaternion.identity, f, null, false);
