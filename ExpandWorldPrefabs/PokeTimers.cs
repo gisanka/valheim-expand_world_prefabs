@@ -12,8 +12,10 @@ public static class PokeTimers
 {
   private const int Format = 2;
   internal static readonly int StorageHash = ZdoHelper.Hash("ewp_pending_pokes");
-  private sealed class Entry(ZDOID id, double due, string[] args)
+  private sealed class Entry(ZDOID id, double due, string[] args, EwpProfiler.TraceToken trace = default, bool restored = false)
   {
+    internal readonly EwpProfiler.TraceToken Trace = trace;
+    internal readonly bool Restored = restored;
     internal readonly ZDOID Id = id;
     internal readonly double Due = due;
     internal readonly string[] Args = args;
@@ -21,6 +23,8 @@ public static class PokeTimers
   private static readonly DelayedQueue<Entry> Pending = new();
   private static readonly Dictionary<ZDOID, List<Entry>> ByTarget = [];
   private static readonly HashSet<ZDOID> Dirty = [];
+  private static int ScheduledCount;
+  internal static int PendingCount => ScheduledCount;
 
   public static void Initialize()
   {
@@ -33,11 +37,13 @@ public static class PokeTimers
     Pending.Clear();
     ByTarget.Clear();
     Dirty.Clear();
+    ScheduledCount = 0;
   }
 
   private static void Insert(Entry entry)
   {
     Pending.Add(entry.Due, entry);
+    ScheduledCount++;
     Dirty.Add(entry.Id);
     if (!ByTarget.TryGetValue(entry.Id, out var entries))
       ByTarget[entry.Id] = entries = [];
@@ -51,33 +57,41 @@ public static class PokeTimers
       Log.Warning("Skipped delayed poke with a non-finite delay.");
       return;
     }
+    var trace = EwpProfiler.CaptureTrace();
+    var queued = 0;
     for (var i = 0; i < targets.Length; i++)
     {
       try
       {
         var target = ZDOMan.instance.GetZDO(targets[i]);
         if (target == null) continue;
-        Insert(new Entry(target.m_uid, ZNet.instance.m_netTime + delay, args));
+        Insert(new Entry(target.m_uid, ZNet.instance.m_netTime + delay, args, trace));
+        queued++;
       }
       catch (ArgumentOutOfRangeException)
       {
         Log.Warning("Skipped delayed poke with an invalid target ID.");
       }
     }
+    EwpProfiler.Queued(queued);
   }
 
   private static void Remove(Entry entry)
   {
     var entries = ByTarget[entry.Id];
-    entries.Remove(entry);
+    if (entries.Remove(entry)) ScheduledCount--;
     if (entries.Count == 0) ByTarget.Remove(entry.Id);
     Dirty.Add(entry.Id);
   }
 
   private static void Remove(ZDOID id)
   {
-    if (ByTarget.Remove(id))
+    if (ByTarget.TryGetValue(id, out var entries))
+    {
+      ScheduledCount -= entries.Count;
+      ByTarget.Remove(id);
       Pending.RemoveWhere(entry => entry.Id == id);
+    }
     Dirty.Remove(id);
   }
 
@@ -90,7 +104,12 @@ public static class PokeTimers
         // Consume before dispatch: a throwing recipient must not replay earlier recipients.
         Remove(entry);
         if (ZDOMan.instance.GetZDO(entry.Id) != null)
+        {
+          EwpProfiler.RecordPokeDispatch(ZNet.instance.m_netTime - entry.Due,
+            entry.Restored, entry.Args.Length > 0 ? entry.Args[0] : "");
+          using var profiling = EwpProfiler.BeginDeferred(entry.Trace, entry.Args.Length > 0 ? entry.Args[0] : "");
           Manager.Handle(ActionType.Poke, entry.Args, entry.Id);
+        }
         return null;
       });
     }
@@ -152,7 +171,7 @@ public static class PokeTimers
         var args = new string[argc];
         for (var a = 0; a < argc; a++)
           args[a] = pkg.ReadString();
-        loaded.Add(new Entry(target.m_uid, due, args));
+        loaded.Add(new Entry(target.m_uid, due, args, default, true));
       }
       if (pkg.GetPos() != pkg.Size()) throw new InvalidOperationException("Trailing poke timer data.");
       foreach (var entry in loaded) Insert(entry);

@@ -1,0 +1,182 @@
+--- a/ExpandWorldPrefabs/service/FileLoading.cs
++++ b/ExpandWorldPrefabs/service/FileLoading.cs
+@@ -111,6 +111,7 @@
+   public static void ReloadAll()
+   {
+     if (ExpandWorld.Prefab.Helper.IsClient()) return;
++    using var profile = ExpandWorld.Prefab.EwpProfiler.Begin("yaml-reload", "FileLoading.ReloadAll");
+     EnsurePrefabFile();
+     Cache.Clear();
+     var changes = Changes.TakeAll();
+@@ -128,6 +129,7 @@
+ 
+   private static bool OnChanges(YamlChanges changes)
+   {
++    using var profile = ExpandWorld.Prefab.EwpProfiler.Begin("yaml-reload", "FileLoading.OnChanges");
+     try
+     {
+       var (modified, prefabs) = StoreChanges(changes, true);
+@@ -158,6 +160,19 @@
+   {
+     var modified = 0;
+     var prefabs = false;
++    // This detector count is not proof of a valid parsed entry: failed parses
++    // can also have an acknowledged hash in the existing reload pipeline.
++    ExpandWorld.Prefab.StartupProfiler.Count("Unchanged file hashes (detector)", changes.Unchanged);
++    ExpandWorld.Prefab.StartupProfiler.Count("Changed YAML files", changes.Changed.Count);
++    ExpandWorld.Prefab.StartupProfiler.Count("Failed YAML reads", changes.Failed.Count);
++    ExpandWorld.Prefab.StartupProfiler.Count("Listed YAML files", changes.Files.Count);
++    if (ExpandWorld.Prefab.StartupProfiler.Collecting)
++    {
++      var changedOrFailed = new HashSet<string>(changes.Changed.Select(f => f.Path), StringComparer.OrdinalIgnoreCase);
++      changedOrFailed.UnionWith(changes.Failed.Select(f => f.Path));
++      ExpandWorld.Prefab.StartupProfiler.Count("Retained in-memory entries (no detected change)",
++        changes.Files.Count(path => !changedOrFailed.Contains(path) && Cache.Contains(path)));
++    }
+     foreach (var failed in changes.Failed)
+       Log.Warning($"YAML reload skipped '{DisplayPath(failed.Path)}': {failed.Error}. Previous valid entries remain active (if any).");
+     foreach (var file in changes.Changed)
+@@ -171,7 +186,11 @@
+           continue;
+         }
+         entries.ContentHash = file.Hash; // Hash of precisely the text snapshot that parsed successfully.
+-        if (persistent != null && cacheable) persistent.Store(file, entries);
++        if (persistent != null)
++        {
++          if (cacheable) persistent.Store(file, entries);
++          else ExpandWorld.Prefab.StartupProfiler.Count("Persistent cache skipped: parser fallback");
++        }
+       }
+       Cache.Store(file.Path, entries);
+       modified++;
+--- a/ExpandWorldPrefabs/service/Yaml.cs
++++ b/ExpandWorldPrefabs/service/Yaml.cs
+@@ -212,9 +212,10 @@
+ 
+   private static bool TryDeserializeNormalized(string text, out List<ExpandWorld.Prefab.RuleYaml> result)
+   {
+-    try
+-    {
+-      var parser = new NormalizingParser(text, conservative: true);
++    NormalizingParser? parser = null;
++    try
++    {
++      parser = new NormalizingParser(text, ExpandWorld.Prefab.StartupProfiler.Collecting, true);
+       result = Deserializer().Deserialize<List<ExpandWorld.Prefab.RuleYaml>>(parser) ?? [];
+       // The legacy normalizer traverses the entire stream, even if the
+       // deserializer stops early. Let the reference path handle trailing events.
+@@ -225,8 +226,10 @@
+     catch (Exception)
+     {
+       result = [];
++      ExpandWorld.Prefab.StartupProfiler.Count("Streaming parser fallback");
+       return false;
+     }
++    finally { ExpandWorld.Prefab.StartupProfiler.Count("Streaming parser inclusive ticks", parser?.Ticks ?? 0); }
+   }
+ 
+   private static string PreParse(string[] lines)
+--- a/ExpandWorldPrefabs/service/PersistentYamlCache.cs
++++ b/ExpandWorldPrefabs/service/PersistentYamlCache.cs
+@@ -56,19 +56,26 @@
+     entries = null!;
+     try
+     {
+-      var bytes = ReadPayload(CachePath(file.Path), Identity(file.Path), Fingerprint(file), out _);
++      var bytes = ReadPayload(CachePath(file.Path), Identity(file.Path), Fingerprint(file), out var reason);
+       if (bytes == null)
+       {
++        StartupProfiler.Count("Persistent cache miss");
++        StartupProfiler.Count("Persistent cache miss: " + reason);
++        if (reason != "absent") StartupProfiler.Count("Persistent cache fallback");
+         return false;
+       }
+       entries = YamlDtoBinary.Decode(bytes);
+       if (!string.Equals(entries.ContentHash, file.Hash, StringComparison.Ordinal))
+         throw new InvalidDataException("DTO content hash mismatch.");
++      StartupProfiler.Count("Persistent cache hit");
+       return true;
+     }
+     catch (Exception)
+     {
+       entries = null!;
++      StartupProfiler.Count("Persistent cache miss");
++      StartupProfiler.Count("Persistent cache miss: read or decode error");
++      StartupProfiler.Count("Persistent cache fallback");
+       return false;
+     }
+   }
+@@ -100,6 +107,7 @@
+       reason = "size or truncation";
+       if (length <= 0 || length != stream.Length - stream.Position) return null;
+       var payload = reader.ReadBytes(length);
++      StartupProfiler.Count("Persistent cache bytes read", stream.Position);
+       reason = "checksum";
+       if (payload.Length != length || !Digest(payload).SequenceEqual(checksum)) return null;
+       reason = "";
+@@ -116,14 +124,17 @@
+     }
+     catch (Exception)
+     {
++      StartupProfiler.Count("Persistent cache serialization skipped");
+       return;
+     }
+     try
+     {
+       Directory.CreateDirectory(directory);
+       WritePayload(CachePath(file.Path), Identity(file.Path), Fingerprint(file), payload);
++      StartupProfiler.Count("Persistent cache bytes written", HeaderSize + payload.Length);
++      StartupProfiler.Count("Persistent cache writes");
+     }
+-    catch (Exception) { }
++    catch (Exception) { StartupProfiler.Count("Persistent cache write error"); }
+   }
+ 
+   private static void WritePayload(string path, byte[] identity, byte[] fingerprint, byte[] payload)
+@@ -168,9 +179,9 @@
+         bool owned = hex && (parts.Length == 2 && parts[1] == "ewpc" || parts.Length == 4 && parts[1] == "ewpc" &&
+           Guid.TryParseExact(parts[2], "N", out _) && parts[3] == "tmp");
+         if (!owned || live.Contains(path) || File.GetLastWriteTimeUtc(path) >= cutoff) continue;
+-        try { File.Delete(path); } catch (Exception) { }
++        try { File.Delete(path); StartupProfiler.Count("Persistent cache pruned"); } catch (Exception) { }
+       }
+     }
+-    catch (Exception) { }
++    catch (Exception) { StartupProfiler.Count("Persistent cache cleanup error"); }
+   }
+ }
+--- a/ExpandWorldPrefabs/service/NormalizingParser.cs
++++ b/ExpandWorldPrefabs/service/NormalizingParser.cs
+@@ -1,4 +1,5 @@
+ using System.Collections.Generic;
++using System.Diagnostics;
+ using System.IO;
+ using YamlDotNet.Core;
+ using YamlDotNet.Core.Events;
+@@ -6,7 +7,7 @@
+ namespace Service;
+ 
+ // One frame per open collection, and at most two pending synthetic events.
+-internal sealed class NormalizingParser(string yaml, bool conservative = false) : IParser
++internal sealed class NormalizingParser(string yaml, bool measure = false, bool conservative = false) : IParser
+ {
+   private struct Frame(bool mapping)
+   {
+@@ -19,8 +20,17 @@
+   private readonly List<Frame> stack = new();
+   private ParsingEvent? pendingValue, pendingEnd;
+   public ParsingEvent? Current { get; private set; }
++  internal long Ticks { get; private set; }
+ 
+   public bool MoveNext()
++  {
++    if (!measure) return Advance();
++    long start = Stopwatch.GetTimestamp();
++    try { return Advance(); }
++    finally { Ticks += Stopwatch.GetTimestamp() - start; }
++  }
++
++  private bool Advance()
+   {
+     if (pendingValue != null)
+     {

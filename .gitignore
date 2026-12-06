@@ -6,3 +6,6 @@ obj
 
 Directory.Build.props.user
 /Directory.Build.props.user
+
+.ewp-profiler-libs/
+/artifacts

@@ -111,6 +111,7 @@ public static class FileLoading
   public static void ReloadAll()
   {
     if (ExpandWorld.Prefab.Helper.IsClient()) return;
+    using var profile = ExpandWorld.Prefab.EwpProfiler.Begin("yaml-reload", "FileLoading.ReloadAll");
     EnsurePrefabFile();
     Cache.Clear();
     var changes = Changes.TakeAll();
@@ -127,6 +128,7 @@ public static class FileLoading
 
   private static bool OnChanges(YamlChanges changes)
   {
+    using var profile = ExpandWorld.Prefab.EwpProfiler.Begin("yaml-reload", "FileLoading.OnChanges");
     try
     {
       var (modified, prefabs) = StoreChanges(changes, true);
@@ -150,6 +152,19 @@ public static class FileLoading
     var prefabs = false;
     foreach (var failed in changes.Failed)
       Log.Warning($"YAML reload skipped '{DisplayPath(failed.Path)}': {failed.Error}. Previous valid entries remain active (if any).");
+    // This detector count is not proof of a valid parsed entry: failed parses
+    // can also have an acknowledged hash in the existing reload pipeline.
+    ExpandWorld.Prefab.StartupProfiler.Count("Unchanged file hashes (detector)", changes.Unchanged);
+    ExpandWorld.Prefab.StartupProfiler.Count("Changed YAML files", changes.Changed.Count);
+    ExpandWorld.Prefab.StartupProfiler.Count("Failed YAML reads", changes.Failed.Count);
+    ExpandWorld.Prefab.StartupProfiler.Count("Listed YAML files", changes.Files.Count);
+    if (ExpandWorld.Prefab.StartupProfiler.Collecting)
+    {
+      var changedOrFailed = new HashSet<string>(changes.Changed.Select(f => f.Path), StringComparer.OrdinalIgnoreCase);
+      changedOrFailed.UnionWith(changes.Failed.Select(f => f.Path));
+      ExpandWorld.Prefab.StartupProfiler.Count("Retained in-memory entries (no detected change)",
+        changes.Files.Count(path => !changedOrFailed.Contains(path) && Cache.Contains(path)));
+    }
     foreach (var file in changes.Changed)
     {
       if (!Yaml.ParseMixed(file.Path, file.Content, out var entries, out var error))
@@ -157,6 +172,7 @@ public static class FileLoading
         Log.Warning($"YAML reload skipped '{DisplayPath(file.Path)}': {error}. Previous valid entries remain active (if any).");
         continue;
       }
+      entries.ContentHash = file.Hash; // Hash of precisely the text snapshot that parsed successfully.
       Cache.Store(file.Path, entries);
       modified++;
       prefabs |= IsPrefabPath(file.Path);
