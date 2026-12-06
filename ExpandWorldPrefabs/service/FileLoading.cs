@@ -115,6 +115,7 @@ public static class FileLoading
     Cache.Clear();
     var changes = Changes.TakeAll();
     StoreChanges(changes, false);
+    if (ExpandWorld.Prefab.Config.PersistentYaml) CreatePersistentCache(ExpandWorld.Prefab.Config.StreamingYaml).Prune(changes.Files);
     Rebuild(changes.Files, true);
   }
 
@@ -143,8 +144,17 @@ public static class FileLoading
     }
   }
 
+  private static PersistentYamlCache CreatePersistentCache(bool streaming) => new(
+    Path.Combine(Paths.ConfigPath, "..", "cache", "expand_world_prefabs", "yaml-v1"), streaming);
+
   // Invalid YAML never replaces a previously valid entry. Returns how many cache entries changed.
   internal static (int Modified, bool Prefabs) StoreChanges(YamlChanges changes, bool backup)
+  {
+    bool streaming = ExpandWorld.Prefab.Config.StreamingYaml;
+    return StoreChanges(changes, backup, ExpandWorld.Prefab.Config.PersistentYaml ? CreatePersistentCache(streaming) : null, streaming);
+  }
+
+  internal static (int Modified, bool Prefabs) StoreChanges(YamlChanges changes, bool backup, PersistentYamlCache? persistent, bool streaming)
   {
     var modified = 0;
     var prefabs = false;
@@ -152,10 +162,16 @@ public static class FileLoading
       Log.Warning($"YAML reload skipped '{DisplayPath(failed.Path)}': {failed.Error}. Previous valid entries remain active (if any).");
     foreach (var file in changes.Changed)
     {
-      if (!Yaml.ParseMixed(file.Path, file.Content, out var entries, out var error))
+      Yaml.MixedFileEntries entries;
+      if (persistent == null || !persistent.TryLoad(file, out entries))
       {
-        Log.Warning($"YAML reload skipped '{DisplayPath(file.Path)}': {error}. Previous valid entries remain active (if any).");
-        continue;
+        if (!Yaml.ParseMixed(file.Path, file.Content, streaming, out entries, out var error, out var cacheable))
+        {
+          Log.Warning($"YAML reload skipped '{DisplayPath(file.Path)}': {error}. Previous valid entries remain active (if any).");
+          continue;
+        }
+        entries.ContentHash = file.Hash; // Hash of precisely the text snapshot that parsed successfully.
+        if (persistent != null && cacheable) persistent.Store(file, entries);
       }
       Cache.Store(file.Path, entries);
       modified++;

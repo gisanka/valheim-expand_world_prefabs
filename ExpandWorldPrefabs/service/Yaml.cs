@@ -8,16 +8,36 @@ namespace Service;
 
 public class Yaml
 {
+  // Physical source coordinates in the original mixed YAML text, before normalization.
+  // EndLine is inclusive and includes trailing comments/blank lines before the next item.
+  public readonly struct SourceSpan(int yamlItem, int startLine, int endLine)
+  {
+    public int YamlItem { get; } = yamlItem;
+    public int StartLine { get; } = startLine;
+    public int EndLine { get; } = endLine;
+  }
+
   public class MixedFileEntries
   {
     public List<ExpandWorld.Prefab.RuleYaml> ScriptEntries = [];
     public List<Data.DataYaml> DataEntries = [];
     public List<ExpandWorld.Prefab.ConfigYaml> ConfigEntries = [];
+    public List<SourceSpan> ScriptSources = [];
+    // Set only when FileLoading successfully stores the parsed text snapshot.
+    public string ContentHash = "";
   }
 
   // Parse an already read text snapshot; never reads or modifies files.
   public static bool ParseMixed(string file, string content, out MixedFileEntries result, out string error)
+    => ParseMixed(file, content, ExpandWorld.Prefab.Config.StreamingYaml, out result, out error);
+
+  internal static bool ParseMixed(string file, string content, bool streaming, out MixedFileEntries result, out string error)
+    => ParseMixed(file, content, streaming, out result, out error, out _);
+
+  internal static bool ParseMixed(string file, string content, bool streaming, out MixedFileEntries result, out string error, out bool cacheable)
   {
+    cacheable = false;
+    bool strict = true;
     result = new MixedFileEntries();
     error = "";
     var parsed = new MixedFileEntries();
@@ -31,24 +51,36 @@ public class Yaml
       }
       var split = SplitMixed([.. lines]);
       if (split.ScriptLines.Count == 0 && split.DataLines.Count == 0 && split.ConfigLines.Count == 0)
-        return Deserialize<ExpandWorld.Prefab.RuleYaml>(file, content, out _, out error);
+      {
+        bool success = Deserialize<ExpandWorld.Prefab.RuleYaml>(file, content, out _, out error, out var strictEmpty);
+        cacheable = success && strictEmpty;
+        return success;
+      }
       if (split.ScriptLines.Count > 0)
       {
-        if (!Deserialize(file, PreParse([.. split.ScriptLines]), out List<ExpandWorld.Prefab.RuleYaml> rules, out error)) return false;
+        if (!DeserializeScripts(file, [.. split.ScriptLines], streaming, out var rules, out error, out var strictRules)) return false;
+        strict &= strictRules;
         parsed.ScriptEntries = rules;
+        // Keep source indices parallel to the successfully deserialized script list.
+        // An unusual parser count mismatch must not affect rule loading.
+        if (rules.Count == split.ScriptSources.Count)
+          parsed.ScriptSources = split.ScriptSources;
         parsed.DataEntries.AddRange(ExpandWorld.Prefab.DataField.Hoist(rules, file));
       }
       if (split.DataLines.Count > 0)
       {
-        if (!Deserialize(file, string.Join("\n", split.DataLines), out List<Data.DataYaml> data, out error)) return false;
+        if (!Deserialize(file, string.Join("\n", split.DataLines), out List<Data.DataYaml> data, out error, out var strictData)) return false;
+        strict &= strictData;
         parsed.DataEntries.InsertRange(0, data);
       }
       if (split.ConfigLines.Count > 0)
       {
-        if (!Deserialize(file, string.Join("\n", split.ConfigLines), out List<ExpandWorld.Prefab.ConfigYaml> config, out error)) return false;
+        if (!Deserialize(file, string.Join("\n", split.ConfigLines), out List<ExpandWorld.Prefab.ConfigYaml> config, out error, out var strictConfig)) return false;
+        strict &= strictConfig;
         parsed.ConfigEntries = config;
       }
       result = parsed;
+      cacheable = strict;
       return true;
     }
     catch (Exception ex)
@@ -63,6 +95,7 @@ public class Yaml
     public List<string> ScriptLines = [];
     public List<string> DataLines = [];
     public List<string> ConfigLines = [];
+    public List<SourceSpan> ScriptSources = [];
   }
 
   private static MixedSplit SplitMixed(string[] lines)
@@ -70,12 +103,15 @@ public class Yaml
     var split = new MixedSplit();
     List<string> pending = [];
     List<string> block = [];
-    foreach (var line in lines)
+    int yamlItem = 0;
+    int startLine = 0;
+    for (int i = 0; i < lines.Length; i++)
     {
+      var line = lines[i];
       if (IsTopLevelListItem(line))
       {
         if (block.Count > 0)
-          AddMixedBlock(split, block);
+          AddMixedBlock(split, block, new SourceSpan(yamlItem, startLine, i));
         block = [];
         if (pending.Count > 0)
         {
@@ -83,6 +119,8 @@ public class Yaml
           pending.Clear();
         }
         block.Add(line);
+        yamlItem++;
+        startLine = i + 1;
       }
       else
       {
@@ -93,18 +131,21 @@ public class Yaml
       }
     }
     if (block.Count > 0)
-      AddMixedBlock(split, block);
+      AddMixedBlock(split, block, new SourceSpan(yamlItem, startLine, lines.Length));
     return split;
   }
 
-  private static void AddMixedBlock(MixedSplit split, List<string> block)
+  private static void AddMixedBlock(MixedSplit split, List<string> block, SourceSpan source)
   {
     if (IsConfigBlock(block))
       split.ConfigLines.AddRange(block);
     else if (IsDataBlock(block))
       split.DataLines.AddRange(block);
     else
+    {
       split.ScriptLines.AddRange(block);
+      split.ScriptSources.Add(source);
+    }
   }
 
   private static bool IsTopLevelListItem(string line)
@@ -153,6 +194,41 @@ public class Yaml
     return key;
   }
 
+  private static bool DeserializeScripts(string file, string[] lines, bool streaming, out List<ExpandWorld.Prefab.RuleYaml> result, out string error, out bool strict)
+  {
+    if (streaming && TryDeserializeNormalized(string.Join("\n", lines), out result))
+    {
+      error = "";
+      strict = true;
+      return true;
+    }
+    // Re-run the original path on failure, preserving its normalization errors,
+    // tolerant retry and diagnostic text (and using a fresh parser).
+    bool success = Deserialize(file, PreParse(lines), out result, out error, out strict);
+    // A failed streaming attempt can conceal a semantic mismatch; do not persist it.
+    strict &= !streaming;
+    return success;
+  }
+
+  private static bool TryDeserializeNormalized(string text, out List<ExpandWorld.Prefab.RuleYaml> result)
+  {
+    try
+    {
+      var parser = new NormalizingParser(text, conservative: true);
+      result = Deserializer().Deserialize<List<ExpandWorld.Prefab.RuleYaml>>(parser) ?? [];
+      // The legacy normalizer traverses the entire stream, even if the
+      // deserializer stops early. Let the reference path handle trailing events.
+      if (parser.Current != null && parser.Current is not YamlDotNet.Core.Events.StreamEnd)
+        throw new YamlDotNet.Core.YamlException("Unconsumed YAML events.");
+      return true;
+    }
+    catch (Exception)
+    {
+      result = [];
+      return false;
+    }
+  }
+
   private static string PreParse(string[] lines)
   {
     return FilterShorthand.Normalize(string.Join("\n", lines));
@@ -160,9 +236,10 @@ public class Yaml
   private static IDeserializer Deserializer() => new DeserializerBuilder().WithNamingConvention(CamelCaseNamingConvention.Instance).WithTypeConverter(new ExpandWorld.Prefab.FlexibleYamlConverter()).Build();
   private static IDeserializer DeserializerUnSafe() => new DeserializerBuilder().WithNamingConvention(CamelCaseNamingConvention.Instance).WithTypeConverter(new ExpandWorld.Prefab.FlexibleYamlConverter()).IgnoreUnmatchedProperties().Build();
 
-  private static bool Deserialize<T>(string file, string text, out List<T> result, out string error)
+  private static bool Deserialize<T>(string file, string text, out List<T> result, out string error, out bool strict)
   {
     error = "";
+    strict = true;
     try
     {
       result = Deserializer().Deserialize<List<T>>(text) ?? [];
@@ -170,6 +247,7 @@ public class Yaml
     }
     catch (Exception strictError)
     {
+      strict = false;
       try
       {
         result = DeserializerUnSafe().Deserialize<List<T>>(text) ?? [];
